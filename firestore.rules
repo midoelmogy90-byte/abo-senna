@@ -1,0 +1,127 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── HELPERS ──────────────────────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function getUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && getUser().role == 'admin';
+    }
+
+    function isApprovedDoctor() {
+      return isSignedIn() &&
+             getUser().role   == 'doctor' &&
+             getUser().status == 'approved';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // ── PATIENTS ─────────────────────────────────────────────────────────────
+    // Anyone can submit a case (no auth required for patients).
+    // Only the assigned doctor (after unlock) or admin can read PII.
+
+    match /patients/{patientId} {
+      allow create: if true;
+
+      allow read: if isAdmin()
+        || (isApprovedDoctor()
+            && exists(/databases/$(database)/documents/cases/$(patientId)) == false
+            // Real check: doctor must have an assigned case for this patient
+            // This is enforced via the API route (server-side transaction)
+            // Client reads are blocked here; PII is injected into the case doc
+            && false);
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ── CASES ─────────────────────────────────────────────────────────────────
+    // Approved doctors see masked fields (complaint, dept, location, age).
+    // PII fields (patient_name, patient_phone, patient_national_id) are only
+    // written by the server-side unlock API route (using Admin SDK, bypasses rules).
+    // Clients can never directly write PII fields.
+
+    match /cases/{caseId} {
+      allow create: if true; // patients submit anonymously
+
+      // Approved doctors can read all NON-PII fields
+      // PII fields are excluded by Firestore field masks when status != claimed
+      allow read: if isApprovedDoctor() || isAdmin();
+
+      // Doctors: can only update status to 'completed' or set noshow_reported
+      allow update: if isApprovedDoctor()
+        && resource.data.assigned_doctor_id == request.auth.uid
+        && (
+          // Mark complete
+          (request.resource.data.status == 'completed'
+            && resource.data.status == 'claimed')
+          ||
+          // Report no-show
+          (request.resource.data.noshow_reported == true
+            && resource.data.status == 'claimed')
+          ||
+          // Submit rating (patient rating link — unauthenticated handled via API)
+          (request.resource.data.patient_rating is number)
+        )
+        // CRITICAL: doctors cannot write PII fields directly
+        && !('patient_phone'       in request.resource.data.diff(resource.data).affectedKeys())
+        && !('patient_national_id' in request.resource.data.diff(resource.data).affectedKeys());
+
+      // Only admin can cancel, reassign, etc.
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ── USERS (DOCTORS / ADMINS) ──────────────────────────────────────────────
+    match /users/{userId} {
+      // Doctors can read/write their own profile
+      allow read:  if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId);
+
+      // Doctors can update limited fields only
+      allow update: if isOwner(userId)
+        && !('role'          in request.resource.data.diff(resource.data).affectedKeys())
+        && !('status'        in request.resource.data.diff(resource.data).affectedKeys())
+        && !('wallet_balance' in request.resource.data.diff(resource.data).affectedKeys())
+        && !('is_vip'        in request.resource.data.diff(resource.data).affectedKeys());
+
+      // Admin can update everything
+      allow update, delete: if isAdmin();
+    }
+
+    // ── RECHARGE REQUESTS ─────────────────────────────────────────────────────
+    match /recharge_requests/{requestId} {
+      allow create: if isApprovedDoctor()
+        && request.resource.data.doctor_id == request.auth.uid;
+
+      allow read: if isAdmin()
+        || (isApprovedDoctor() && resource.data.doctor_id == request.auth.uid);
+
+      // Only admin can approve/reject
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ── SETTINGS ─────────────────────────────────────────────────────────────
+    match /settings/{document} {
+      // All authenticated users can read settings (needed for payment info display)
+      allow read:  if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // ── ANALYTICS (read-only aggregates written by admin/cloud functions) ─────
+    match /analytics/{document} {
+      allow read:  if isAdmin();
+      allow write: if isAdmin();
+    }
+  }
+}

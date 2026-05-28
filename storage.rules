@@ -1,0 +1,40 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ── ID IMAGES (doctor uploads during registration) ────────────────────────
+    match /id_images/{userId}/{fileName} {
+      // Only the owner or admin can upload/read their own ID image
+      allow write: if request.auth != null && request.auth.uid == userId
+        && request.resource.size < 10 * 1024 * 1024  // max 10MB
+        && request.resource.contentType.matches('image/.*');
+
+      allow read: if request.auth != null
+        && (request.auth.uid == userId
+            || firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin');
+    }
+
+    // ── CASE ATTACHMENTS (X-rays, photos uploaded by patients) ───────────────
+    match /case_attachments/{fileName} {
+      // Anyone can upload (unauthenticated patient form)
+      allow write: if request.resource.size < 15 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+
+      // Only approved doctors and admins can read
+      allow read: if request.auth != null
+        && (firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin'
+            || firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.status == 'approved');
+    }
+
+    // ── RECHARGE RECEIPTS ─────────────────────────────────────────────────────
+    match /recharge_receipts/{doctorId}/{fileName} {
+      allow write: if request.auth != null && request.auth.uid == doctorId
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+
+      allow read: if request.auth != null
+        && (request.auth.uid == doctorId
+            || firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin');
+    }
+  }
+}
